@@ -1,8 +1,21 @@
 // middleware.ts
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyToken } from '@/lib/auth';
 
 const ADMIN_PREFIX = '/control-panel-92x';
+
+type AdminRole = 'superadmin' | 'writer';
+
+type AdminTokenPayload = {
+  role: AdminRole;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isAdminRole(value: unknown): value is AdminRole {
+  return value === 'superadmin' || value === 'writer';
+}
 
 const SUPERADMIN_ONLY = [
   '/control-panel-92x/team',
@@ -15,13 +28,75 @@ const PUBLIC_ADMIN = [
   '/control-panel-92x/',
 ];
 
+function decodeBase64Url(value: string) {
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) {
+    throw new Error('Invalid JWT encoding');
+  }
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function verifyAdminToken(token: string): Promise<AdminTokenPayload | null> {
+  try {
+    const secret = process.env.JWT_SECRET;
+    if (!secret) return null;
+
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+
+    const header: unknown = JSON.parse(
+      new TextDecoder().decode(decodeBase64Url(parts[0]))
+    );
+    if (!isRecord(header) || header.alg !== 'HS256') return null;
+
+    const key = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const isValid = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      decodeBase64Url(parts[2]),
+      new TextEncoder().encode(`${parts[0]}.${parts[1]}`)
+    );
+    if (!isValid) return null;
+
+    const payload: unknown = JSON.parse(
+      new TextDecoder().decode(decodeBase64Url(parts[1]))
+    );
+    if (!isRecord(payload)) return null;
+    if (typeof payload.exp !== 'number' || payload.exp <= Date.now() / 1000) {
+      return null;
+    }
+    if ('nbf' in payload) {
+      if (typeof payload.nbf !== 'number' || payload.nbf > Date.now() / 1000) {
+        return null;
+      }
+    }
+    if (!isAdminRole(payload.role)) return null;
+
+    return { role: payload.role };
+  } catch {
+    return null;
+  }
+}
+
 // CORS allowed origins
 const ALLOWED_ORIGINS = [
   'https://eimemes.vercel.app',
   'http://localhost:3000',
 ];
 
-function handleAdminAuth(req: NextRequest): NextResponse | null {
+async function handleAdminAuth(req: NextRequest): Promise<NextResponse | null> {
   const { pathname } = req.nextUrl;
 
   if (!pathname.startsWith(ADMIN_PREFIX)) return null;
@@ -32,28 +107,21 @@ function handleAdminAuth(req: NextRequest): NextResponse | null {
     return NextResponse.redirect(new URL(ADMIN_PREFIX, req.url));
   }
 
-  try {
-    // Use proper JWT verification instead of manual parsing
-    const payload = verifyToken(token);
-    if (!payload) {
-      const res = NextResponse.redirect(new URL(ADMIN_PREFIX, req.url));
-      res.cookies.delete('admin_token');
-      return res;
-    }
-
-    const isSuperAdminRoute = SUPERADMIN_ONLY.some(p => pathname.startsWith(p));
-    if (isSuperAdminRoute && payload.role !== 'superadmin') {
-      return NextResponse.redirect(
-        new URL('/control-panel-92x/dashboard?forbidden=1', req.url)
-      );
-    }
-
-    return null;
-  } catch {
+  const payload = await verifyAdminToken(token);
+  if (!payload) {
     const res = NextResponse.redirect(new URL(ADMIN_PREFIX, req.url));
     res.cookies.delete('admin_token');
     return res;
   }
+
+  const isSuperAdminRoute = SUPERADMIN_ONLY.some(p => pathname.startsWith(p));
+  if (isSuperAdminRoute && payload.role !== 'superadmin') {
+    return NextResponse.redirect(
+      new URL('/control-panel-92x/dashboard?forbidden=1', req.url)
+    );
+  }
+
+  return null;
 }
 
 function handleCORS(req: NextRequest): NextResponse | null {
@@ -84,13 +152,13 @@ function handleCORS(req: NextRequest): NextResponse | null {
   return response;
 }
 
-export function middleware(req: NextRequest) {
+export async function middleware(req: NextRequest) {
   // Check CORS first for API routes
   const corsResponse = handleCORS(req);
   if (corsResponse) return corsResponse;
 
   // Then check admin auth
-  const adminResponse = handleAdminAuth(req);
+  const adminResponse = await handleAdminAuth(req);
   if (adminResponse) return adminResponse;
 
   return NextResponse.next();
